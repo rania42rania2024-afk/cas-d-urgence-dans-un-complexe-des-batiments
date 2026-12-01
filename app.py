@@ -2,22 +2,27 @@
 import streamlit as st
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
+import networkx as nx
+import plotly.express as px
+import plotly.graph_objects as go
 import random
-from collections import deque
 
-# ==========================================
-# 1. PARAMETRES GENERAUX
-# ==========================================
+# =====================================================
+# 1. CONFIGURATION
+# =====================================================
 
+st.set_page_config(
+    page_title="Simulation d'évacuation",
+    page_icon="🚨",
+    layout="wide"
+)
+
+NB_BATIMENTS = 3
+NB_ETAGES = 5
+NB_SALLES = 4
 NB_PERSONNES = 150
-TEMPS_MAX = 600
-NB_REPETITIONS = 40
 
-LIGNES = 55
-COLONNES = 105
-
-GRAINE = 42
+TEMPS_MAX = 1200
 
 SCENARIOS = [
     "Situation normale",
@@ -25,404 +30,795 @@ SCENARIOS = [
     "Forte concentration"
 ]
 
-# ==========================================
-# 2. INTERFACE STREAMLIT
-# ==========================================
+COULEURS = {
+    "Situation normale": "#16A085",
+    "Sortie indisponible": "#E74C3C",
+    "Forte concentration": "#F39C12"
+}
 
-st.set_page_config(
-    page_title="Simulation d'évacuation",
-    layout="wide"
-)
+# =====================================================
+# 2. INTERFACE
+# =====================================================
 
-st.title("Simulation de l'évacuation des bâtiments")
+st.markdown("""
+<style>
+.stApp {
+    background: linear-gradient(135deg, #edf5ff, #ffffff);
+}
+h1, h2, h3 {
+    color: #123B70;
+}
+div[data-testid="stMetric"] {
+    background-color: #e5f1ff;
+    border: 1px solid #b8d8ff;
+    padding: 15px;
+    border-radius: 12px;
+}
+</style>
+""", unsafe_allow_html=True)
 
-st.write(
-    "Étude de l'influence de différentes situations "
-    "sur le déroulement de l'évacuation."
-)
+st.title("🚨 Simulation et optimisation de l'évacuation")
+
+st.markdown("""
+Cette application étudie l'évacuation de 150 personnes réparties
+dans trois bâtiments indépendants.
+""")
 
 st.info(
-    "Trois scénarios sont étudiés : situation normale, "
-    "sortie indisponible et forte concentration."
+    "Modèle : 3 bâtiments | 5 étages | 4 salles par étage | "
+    "2 escaliers et 2 sorties par bâtiment."
 )
 
-# ==========================================
-# 3. CONSTRUCTION DU PLAN
-# ==========================================
+# =====================================================
+# 3. PARAMÈTRES DE SIMULATION
+# =====================================================
 
-def creer_plan():
+st.sidebar.header("⚙️ Paramètres")
 
-    plan = np.zeros((LIGNES, COLONNES), dtype=int)
+nb_repetitions = st.sidebar.slider(
+    "Nombre de répétitions par scénario",
+    min_value=5,
+    max_value=100,
+    value=40,
+    step=5
+)
 
-    plan[10:43, 5:30] = 1
-    plan[10:43, 38:63] = 1
-    plan[10:43, 71:96] = 1
+nb_personnes = st.sidebar.slider(
+    "Nombre de personnes",
+    min_value=30,
+    max_value=300,
+    value=150,
+    step=10
+)
 
-    plan[24:29, 29:39] = 1
-    plan[24:29, 62:72] = 1
+graine = st.sidebar.number_input(
+    "Graine aléatoire",
+    min_value=1,
+    max_value=99999,
+    value=42
+)
 
-    sorties = (
-        [(y, 5) for y in range(15, 18)] +
-        [(y, 5) for y in range(35, 38)] +
-        [(10, x) for x in range(48, 51)] +
-        [(42, x) for x in range(50, 53)] +
-        [(y, 95) for y in range(15, 18)] +
-        [(y, 95) for y in range(35, 38)]
-    )
+# =====================================================
+# 4. CONSTRUCTION DU GRAPHE
+# =====================================================
 
-    return plan, set(sorties)
+def construire_graphe(scenario):
 
-# ==========================================
-# 4. CREATION DES SCENARIOS
-# ==========================================
+    G = nx.Graph()
 
-def creer_scenario(nom):
+    sorties = []
 
-    plan, sorties = creer_plan()
+    for b in range(NB_BATIMENTS):
 
-    sorties_fermees = set()
+        # Création des salles et des couloirs
+        for f in range(NB_ETAGES):
 
-    if nom == "Sortie indisponible":
+            couloir = ("C", b, f)
+            G.add_node(couloir, type="couloir", capacite=12)
 
-        sorties_fermees = {
-            (y, 95)
-            for y in list(range(15, 18)) + list(range(35, 38))
-        }
+            for r in range(NB_SALLES):
 
-        sorties = sorties - sorties_fermees
+                salle = ("R", b, f, r)
 
-        for y, x in sorties_fermees:
-            plan[y, x] = 0
+                G.add_node(
+                    salle,
+                    type="salle",
+                    capacite=10
+                )
 
-    return plan, sorties, sorties_fermees
+                G.add_edge(
+                    salle,
+                    couloir,
+                    weight=1.0
+                )
 
-# ==========================================
-# 5. CALCUL DES DISTANCES
-# ==========================================
+        # Création des deux escaliers
+        for s in range(2):
 
-def calculer_distances(plan, sorties):
+            for f in range(NB_ETAGES):
 
-    distances = np.full(plan.shape, np.inf)
+                escalier = ("S", b, s, f)
 
-    file = deque()
+                G.add_node(
+                    escalier,
+                    type="escalier",
+                    capacite=10
+                )
 
-    for y, x in sorties:
-        distances[y, x] = 0
-        file.append((y, x))
+                G.add_edge(
+                    escalier,
+                    ("C", b, f),
+                    weight=1.0
+                )
 
-    directions = [
-        (-1, 0),
-        (1, 0),
-        (0, -1),
-        (0, 1)
-    ]
+                # Liaison verticale entre les étages
+                if f > 0:
 
-    while file:
+                    precedent = ("S", b, s, f - 1)
 
-        y, x = file.popleft()
+                    G.add_edge(
+                        escalier,
+                        precedent,
+                        weight=3.0
+                    )
 
-        for dy, dx in directions:
+        # Création des deux sorties
+        for e in range(2):
 
-            ny = y + dy
-            nx = x + dx
+            sortie = ("E", b, e)
 
-            if (
-                0 <= ny < LIGNES
-                and 0 <= nx < COLONNES
-                and plan[ny, nx] == 1
-                and distances[ny, nx] == np.inf
-            ):
+            G.add_node(
+                sortie,
+                type="sortie",
+                capacite=8
+            )
 
-                distances[ny, nx] = distances[y, x] + 1
-                file.append((ny, nx))
+            escalier = ("S", b, e, 0)
 
-    return distances
+            G.add_edge(
+                escalier,
+                sortie,
+                weight=1.0
+            )
 
-# ==========================================
-# 6. POSITIONS INITIALES
-# ==========================================
+            sorties.append(sortie)
 
-def generer_positions(plan, sorties, nom, rng):
+    # Scénario : une sortie indisponible par bâtiment
+    if scenario == "Sortie indisponible":
 
-    cases = [
-        (y, x)
-        for y in range(LIGNES)
-        for x in range(COLONNES)
-        if plan[y, x] == 1
-        and (y, x) not in sorties
-    ]
+        for b in range(NB_BATIMENTS):
 
-    if nom == "Forte concentration":
+            sortie_fermee = ("E", b, 1)
 
-        cases = [
-            (y, x)
-            for y in range(18, 36)
-            for x in range(43, 59)
-            if plan[y, x] == 1
-            and (y, x) not in sorties
+            if sortie_fermee in G:
+                G.remove_node(sortie_fermee)
+
+                sorties.remove(sortie_fermee)
+
+    return G, sorties
+
+
+# =====================================================
+# 5. GÉNÉRATION DES PERSONNES
+# =====================================================
+
+def generer_personnes(scenario, nombre, rng):
+
+    personnes = []
+
+    salles = []
+
+    for b in range(NB_BATIMENTS):
+        for f in range(NB_ETAGES):
+            for r in range(NB_SALLES):
+                salles.append(("R", b, f, r))
+
+    if scenario == "Forte concentration":
+
+        # Concentration dans les étages intermédiaires
+        salles_concentrees = [
+            salle for salle in salles
+            if salle[2] in [2, 3]
         ]
 
-    return rng.sample(cases, NB_PERSONNES)
+        choix = [
+            rng.choice(salles_concentrees)
+            for _ in range(nombre)
+        ]
 
-# ==========================================
-# 7. VOISINS
-# ==========================================
+    else:
 
-def voisins(y, x):
+        choix = [
+            rng.choice(salles)
+            for _ in range(nombre)
+        ]
 
-    return [
-        (y - 1, x),
-        (y + 1, x),
-        (y, x - 1),
-        (y, x + 1)
-    ]
+    for i, salle in enumerate(choix):
 
-# ==========================================
-# 8. SIMULATION D'UNE EVACUATION
-# ==========================================
+        personnes.append({
+            "id": i,
+            "position": salle,
+            "reaction": rng.uniform(0, 5),
+            "vitesse": rng.uniform(0.8, 1.4),
+            "temps_prochain": 0
+        })
 
-def simuler(nom, graine):
+    return personnes
 
-    rng = random.Random(graine)
 
-    plan, sorties, sorties_fermees = creer_scenario(nom)
+# =====================================================
+# 6. CHOIX DE LA SORTIE LA PLUS PROCHE
+# =====================================================
 
-    distances = calculer_distances(plan, sorties)
+def trouver_chemin(G, position, sorties):
 
-    positions = generer_positions(
-        plan, sorties, nom, rng
+    chemins = []
+
+    for sortie in sorties:
+
+        try:
+
+            chemin = nx.shortest_path(
+                G,
+                source=position,
+                target=sortie,
+                weight="weight"
+            )
+
+            distance = nx.shortest_path_length(
+                G,
+                source=position,
+                target=sortie,
+                weight="weight"
+            )
+
+            chemins.append((distance, chemin))
+
+        except nx.NetworkXNoPath:
+            continue
+
+        except nx.NodeNotFound:
+            continue
+
+    if not chemins:
+        return None
+
+    chemins.sort(key=lambda x: x[0])
+
+    return chemins[0][1]
+
+
+# =====================================================
+# 7. SIMULATION D'UNE TENTATIVE
+# =====================================================
+
+def simuler(scenario, nombre, seed):
+
+    rng = random.Random(seed)
+
+    G, sorties = construire_graphe(scenario)
+
+    personnes = generer_personnes(
+        scenario,
+        nombre,
+        rng
     )
 
-    personnes = {
-        i: position
-        for i, position in enumerate(positions)
+    actives = {
+        p["id"]: p
+        for p in personnes
     }
 
     temps_evacuation = []
 
-    for temps in range(1, TEMPS_MAX + 1):
+    historique = []
 
-        ordre = list(personnes.keys())
+    trajectoires = {}
+
+    for p in personnes[:8]:
+        trajectoires[p["id"]] = [p["position"]]
+
+    for temps in range(TEMPS_MAX + 1):
+
+        if not actives:
+            break
+
+        ordre = list(actives.keys())
         rng.shuffle(ordre)
 
-        occupees = set(personnes.values())
+        # Occupation actuelle des nœuds
+        occupation = {}
+
+        for p in actives.values():
+
+            position = p["position"]
+
+            occupation[position] = (
+                occupation.get(position, 0) + 1
+            )
 
         for identifiant in ordre:
 
-            if identifiant not in personnes:
+            if identifiant not in actives:
                 continue
 
-            y, x = personnes[identifiant]
+            p = actives[identifiant]
 
-            candidats = []
-
-            for ny, nx in voisins(y, x):
-
-                if not (
-                    0 <= ny < LIGNES
-                    and 0 <= nx < COLONNES
-                ):
-                    continue
-
-                if plan[ny, nx] != 1:
-                    continue
-
-                if distances[ny, nx] >= distances[y, x]:
-                    continue
-
-                candidats.append((ny, nx))
-
-            if not candidats:
+            # Temps de réaction
+            if temps < p["reaction"]:
                 continue
 
-            candidats.sort(
-                key=lambda p: distances[p[0], p[1]]
+            if temps < p["temps_prochain"]:
+                continue
+
+            chemin = trouver_chemin(
+                G,
+                p["position"],
+                sorties
             )
 
-            destination = None
-
-            for case in candidats:
-
-                if case in sorties:
-                    destination = case
-                    break
-
-                if case not in occupees:
-                    destination = case
-                    break
-
-            if destination is None:
+            if chemin is None or len(chemin) < 2:
                 continue
 
-            occupees.remove((y, x))
+            prochaine_position = chemin[1]
 
-            if destination in sorties:
+            capacite = G.nodes[
+                prochaine_position
+            ].get("capacite", 10)
 
-                del personnes[identifiant]
+            occ = occupation.get(
+                prochaine_position,
+                0
+            )
+
+            # Vérification de la capacité
+            if occ >= capacite:
+                continue
+
+            ancienne_position = p["position"]
+
+            occupation[ancienne_position] = max(
+                0,
+                occupation.get(ancienne_position, 0) - 1
+            )
+
+            occupation[prochaine_position] = (
+                occupation.get(prochaine_position, 0) + 1
+            )
+
+            p["position"] = prochaine_position
+
+            # Temps nécessaire pour le déplacement
+            p["temps_prochain"] = (
+                temps + 1 / p["vitesse"]
+            )
+
+            if identifiant in trajectoires:
+                trajectoires[identifiant].append(
+                    prochaine_position
+                )
+
+            # La personne a atteint une sortie
+            if prochaine_position in sorties:
+
                 temps_evacuation.append(temps)
 
-            else:
+                del actives[identifiant]
 
-                personnes[identifiant] = destination
-                occupees.add(destination)
+        historique.append({
+            "Temps": temps,
+            "Personnes évacuées": len(temps_evacuation),
+            "Personnes restantes": len(actives)
+        })
 
-        if len(personnes) == 0:
-            break
+    evacues = len(temps_evacuation)
 
-    evacues = NB_PERSONNES - len(personnes)
+    restantes = len(actives)
 
-    temps_moyen = (
-        np.mean(temps_evacuation)
-        if temps_evacuation else 0
-    )
+    taux = evacues / nombre * 100
 
-    temps_maximal = (
-        max(temps_evacuation)
-        if temps_evacuation else 0
-    )
+    if evacues > 0:
+        temps_moyen = np.mean(temps_evacuation)
+        temps_maximal = np.max(temps_evacuation)
+    else:
+        temps_moyen = np.nan
+        temps_maximal = np.nan
 
     return {
-        "évacués": evacues,
-        "restants": len(personnes),
+        "evacues": evacues,
+        "restantes": restantes,
+        "taux": taux,
         "temps_moyen": temps_moyen,
         "temps_maximal": temps_maximal,
-        "taux": evacues / NB_PERSONNES * 100
+        "historique": historique,
+        "trajectoires": trajectoires
     }
 
-# ==========================================
-# 9. EXECUTION DES REPETITIONS
-# ==========================================
 
-@st.cache_data
-def executer_experiences():
+# =====================================================
+# 8. RÉPÉTITION DES SIMULATIONS
+# =====================================================
+
+def lancer_experiences(nombre, repetitions, seed):
 
     resultats = []
 
+    historiques = {}
+
+    trajectoires_finales = {}
+
+    progression = st.progress(0)
+
+    total = len(SCENARIOS) * repetitions
+    compteur = 0
+
     for scenario in SCENARIOS:
 
-        repetitions = []
+        historiques[scenario] = []
+        trajectoires_finales[scenario] = None
 
-        for r in range(NB_REPETITIONS):
+        for repetition in range(repetitions):
 
             resultat = simuler(
                 scenario,
-                GRAINE + r
+                nombre,
+                seed + compteur
             )
 
-            repetitions.append(resultat)
+            resultats.append({
+                "Scénario": scenario,
+                "Tentative": repetition + 1,
+                "Évacués": resultat["evacues"],
+                "Restants": resultat["restantes"],
+                "Taux (%)": resultat["taux"],
+                "Temps moyen (s)": resultat["temps_moyen"],
+                "Temps maximal (s)": resultat["temps_maximal"]
+            })
 
-        resultats.append({
-            "Scénario": scenario,
-            "Évacués moyens": np.mean(
-                [x["évacués"] for x in repetitions]
-            ),
-            "Personnes restantes": np.mean(
-                [x["restants"] for x in repetitions]
-            ),
-            "Taux d'évacuation (%)": np.mean(
-                [x["taux"] for x in repetitions]
-            ),
-            "Temps moyen (s)": np.mean(
-                [x["temps_moyen"] for x in repetitions]
-            ),
-            "Temps maximal moyen (s)": np.mean(
-                [x["temps_maximal"] for x in repetitions]
+            historiques[scenario].append(
+                resultat["historique"]
             )
-        })
 
-    return pd.DataFrame(resultats)
+            if repetition == 0:
+                trajectoires_finales[scenario] = (
+                    resultat["trajectoires"]
+                )
 
-# ==========================================
-# 10. LANCEMENT DE LA SIMULATION
-# ==========================================
+            compteur += 1
+            progression.progress(compteur / total)
 
-if st.button("Lancer les 40 répétitions"):
+    progression.empty()
 
-    with st.spinner("Simulation en cours..."):
+    return (
+        pd.DataFrame(resultats),
+        historiques,
+        trajectoires_finales
+    )
 
-        df = executer_experiences()
 
-    st.session_state["resultats"] = df
+# =====================================================
+# 9. BOUTON DE LANCEMENT
+# =====================================================
 
-    st.success("Les simulations sont terminées !")
+if st.button(
+    "🚀 Lancer les simulations",
+    use_container_width=True
+):
 
-# ==========================================
-# 11. TABLEAU COMPARATIF
-# ==========================================
+    with st.spinner("Simulation des évacuations en cours..."):
 
-if "resultats" in st.session_state:
+        donnees, historiques, trajectoires = (
+            lancer_experiences(
+                nb_personnes,
+                nb_repetitions,
+                int(graine)
+            )
+        )
 
-    df = st.session_state["resultats"]
+        st.session_state["donnees"] = donnees
+        st.session_state["historiques"] = historiques
+        st.session_state["trajectoires"] = trajectoires
 
-    st.header("Synthèse des indicateurs")
+    st.success("Toutes les simulations sont terminées !")
+
+
+# =====================================================
+# 10. AFFICHAGE DES RÉSULTATS
+# =====================================================
+
+if "donnees" in st.session_state:
+
+    donnees = st.session_state["donnees"]
+
+    historiques = st.session_state["historiques"]
+
+    trajectoires = st.session_state["trajectoires"]
+
+    st.header("📊 Synthèse des indicateurs")
+
+    synthese = donnees.groupby("Scénario").agg(
+        **{
+            "Évacués moyens": ("Évacués", "mean"),
+            "Personnes restantes": ("Restants", "mean"),
+            "Taux d'évacuation (%)": ("Taux (%)", "mean"),
+            "Temps moyen (s)": ("Temps moyen (s)", "mean"),
+            "Temps maximal moyen (s)": ("Temps maximal (s)", "mean")
+        }
+    ).reindex(SCENARIOS).reset_index()
 
     st.dataframe(
-        df.round(2),
+        synthese.round(2),
         use_container_width=True,
         hide_index=True
     )
 
-    # ======================================
-    # 12. GRAPHIQUE DES TEMPS MOYENS
-    # ======================================
-
-    st.subheader("Comparaison des temps moyens")
-
-    graphique = df.set_index("Scénario")[
-        ["Temps moyen (s)"]
-    ]
-
-    st.bar_chart(graphique)
-
-    # ======================================
-    # 13. MEILLEUR SCENARIO
-    # ======================================
-
-    meilleur = df.loc[
-        df["Temps moyen (s)"].idxmin()
-    ]
-
-    st.success(
-        f"Meilleur scénario : {meilleur['Scénario']} "
-        f"avec un temps moyen de "
-        f"{meilleur['Temps moyen (s)']:.2f} secondes."
+    st.caption(
+        "Les indicateurs sont calculés à partir de toutes "
+        "les répétitions réalisées pour chaque scénario."
     )
 
-    # ======================================
-    # 14. GAIN PAR RAPPORT A LA SITUATION NORMALE
-    # ======================================
+    # Indicateurs principaux
+    c1, c2, c3 = st.columns(3)
 
-    temps_initial = df.iloc[0]["Temps moyen (s)"]
+    meilleur = synthese.loc[
+        synthese["Temps moyen (s)"].idxmin()
+    ]
 
-    st.subheader("Gain par rapport à la situation normale")
+    c1.metric(
+        "Meilleur scénario",
+        meilleur["Scénario"]
+    )
 
-    gains = []
+    c2.metric(
+        "Temps moyen",
+        f'{meilleur["Temps moyen (s)"]:.2f} s'
+    )
 
-    for _, ligne in df.iterrows():
+    c3.metric(
+        "Répétitions",
+        nb_repetitions
+    )
 
-        if temps_initial > 0:
+    # =================================================
+    # 11. COMPARAISON DES TEMPS
+    # =================================================
 
-            gain = (
-                (temps_initial - ligne["Temps moyen (s)"])
-                / temps_initial
-            ) * 100
+    st.header("📈 Comparaison des temps moyens")
 
-        else:
-            gain = 0
+    fig = px.bar(
+        synthese,
+        x="Scénario",
+        y="Temps moyen (s)",
+        color="Scénario",
+        color_discrete_map=COULEURS,
+        text_auto=".2f",
+        title="Temps moyen d'évacuation selon le scénario"
+    )
 
-        gains.append(gain)
+    fig.update_layout(
+        showlegend=False,
+        xaxis_title="Scénario",
+        yaxis_title="Temps moyen (secondes)",
+        plot_bgcolor="white"
+    )
 
-    df["Gain (%)"] = gains
+    st.plotly_chart(
+        fig,
+        use_container_width=True
+    )
+
+    # =================================================
+    # 12. TAUX D'ÉVACUATION
+    # =================================================
+
+    st.header("✅ Taux d'évacuation")
+
+    fig2 = px.bar(
+        synthese,
+        x="Scénario",
+        y="Taux d'évacuation (%)",
+        color="Scénario",
+        color_discrete_map=COULEURS,
+        text_auto=".1f",
+        title="Pourcentage de personnes évacuées"
+    )
+
+    fig2.update_layout(
+        yaxis_range=[0, 100],
+        showlegend=False,
+        plot_bgcolor="white"
+    )
+
+    st.plotly_chart(
+        fig2,
+        use_container_width=True
+    )
+
+    # =================================================
+    # 13. ÉVOLUTION DE L'ÉVACUATION
+    # =================================================
+
+    st.header("⏱️ Évolution de l'évacuation")
+
+    scenario_choisi = st.selectbox(
+        "Choisir un scénario",
+        SCENARIOS
+    )
+
+    liste_historiques = historiques[scenario_choisi]
+
+    courbes = []
+
+    for numero, hist in enumerate(liste_historiques):
+
+        if not hist:
+            continue
+
+        df_hist = pd.DataFrame(hist)
+
+        df_hist["Tentative"] = numero + 1
+
+        courbes.append(df_hist)
+
+    if courbes:
+
+        tous_hist = pd.concat(
+            courbes,
+            ignore_index=True
+        )
+
+        moyenne_hist = tous_hist.groupby(
+            "Temps"
+        )["Personnes évacuées"].mean().reset_index()
+
+        fig3 = px.line(
+            moyenne_hist,
+            x="Temps",
+            y="Personnes évacuées",
+            title=f"Progression moyenne — {scenario_choisi}"
+        )
+
+        fig3.update_traces(
+            line=dict(color="#1769AA", width=3)
+        )
+
+        fig3.update_layout(
+            xaxis_title="Temps (secondes)",
+            yaxis_title="Nombre moyen de personnes évacuées",
+            plot_bgcolor="white"
+        )
+
+        st.plotly_chart(
+            fig3,
+            use_container_width=True
+        )
+
+    # =================================================
+    # 14. ANALYSE DES TENTATIVES
+    # =================================================
+
+    st.header("🔬 Analyse des répétitions")
+
+    scenario_detail = st.selectbox(
+        "Scénario à analyser",
+        SCENARIOS,
+        key="detail"
+    )
+
+    details = donnees[
+        donnees["Scénario"] == scenario_detail
+    ]
 
     st.dataframe(
-        df[["Scénario", "Gain (%)"]].round(2),
+        details.round(2),
         use_container_width=True,
         hide_index=True
+    )
+
+    fig4 = px.box(
+        details,
+        y="Temps moyen (s)",
+        points="all",
+        title=f"Dispersion des temps — {scenario_detail}"
+    )
+
+    fig4.update_traces(
+        marker_color=COULEURS[scenario_detail]
+    )
+
+    st.plotly_chart(
+        fig4,
+        use_container_width=True
+    )
+
+    # =================================================
+    # 15. GAIN PAR RAPPORT À LA SITUATION NORMALE
+    # =================================================
+
+    st.header("🎯 Gain par rapport à la situation normale")
+
+    temps_normal = synthese.loc[
+        synthese["Scénario"] == "Situation normale",
+        "Temps moyen (s)"
+    ].iloc[0]
+
+    gains = synthese.copy()
+
+    gains["Gain (%)"] = (
+        (temps_normal - gains["Temps moyen (s)"])
+        / temps_normal
+    ) * 100
+
+    st.dataframe(
+        gains[["Scénario", "Temps moyen (s)", "Gain (%)"]].round(2),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    # =================================================
+    # 16. VALEURS DE RÉFÉRENCE
+    # =================================================
+
+    st.header("📌 Comparaison avec les résultats de référence")
+
+    reference = pd.DataFrame({
+        "Scénario": [
+            "Situation normale",
+            "Sortie indisponible",
+            "Forte concentration"
+        ],
+        "Temps de référence (s)": [
+            16.68,
+            31.06,
+            21.52
+        ]
+    })
+
+    comparaison = synthese[
+        ["Scénario", "Temps moyen (s)"]
+    ].merge(
+        reference,
+        on="Scénario"
+    )
+
+    comparaison["Écart (s)"] = (
+        comparaison["Temps moyen (s)"]
+        - comparaison["Temps de référence (s)"]
+    )
+
+    st.dataframe(
+        comparaison.round(2),
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.caption(
+        "Les temps de référence proviennent des captures "
+        "d'écran fournies. Ils servent de comparaison et "
+        "ne sont pas imposés aux nouvelles simulations."
+    )
+
+    # =================================================
+    # 17. EXPORTATION
+    # =================================================
+
+    st.header("📥 Exporter les résultats")
+
+    csv = donnees.to_csv(
+        index=False
+    ).encode("utf-8-sig")
+
+    st.download_button(
+        "Télécharger les résultats en CSV",
+        data=csv,
+        file_name="resultats_evacuation.csv",
+        mime="text/csv",
+        use_container_width=True
     )
 
 else:
 
-    st.info(
-        "Cliquez sur « Lancer les 40 répétitions » "
+    st.warning(
+        "Cliquez sur « Lancer les simulations » "
         "pour afficher les résultats."
     )
